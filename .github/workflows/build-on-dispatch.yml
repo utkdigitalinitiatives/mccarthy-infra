@@ -632,3 +632,96 @@ jobs:
             View workflow run:
             https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         continue-on-error: true
+
+  # ---------------------------------------------------------------------------
+  # Email the team when a job above fails
+  # ---------------------------------------------------------------------------
+  notify-failure:
+    name: Notify on Failure
+    needs: [build-image, prepare-database, sync-blob-storage, deploy-dev]
+    # Without this job a failed run is silent. The "Dev VM Ready" mail is the
+    # last step of deploy-dev, which is skipped when an earlier job fails, and
+    # GitHub's own failure mail goes to the run's actor, which here is the
+    # dispatch App's bot and not a person. Run 50838825750 failed twice on
+    # 2026-12-21 and the team got no mail either time.
+    #
+    # `failure` only, never `cancelled` or `skipped`. build-image has
+    # cancel-in-progress, so every newer dispatch cancels the older build, and
+    # a bootstrap build skips the three later jobs on purpose. Neither is a
+    # fault, and mail on either would be a false alarm on an ordinary day.
+    #
+    # always() is what lets this job start at all: without a status function a
+    # job is skipped as soon as one of its `needs` fails.
+    #
+    # No `environment:`, so this job presents the same refs/heads/main OIDC
+    # subject as build-image and prepare-database, and prepare-database already
+    # reads the same vault with it. `environment: dev` would log in too, but it
+    # would record a deployment to dev for a run that deployed nothing.
+    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Azure Login
+        uses: azure/login@v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Same as the step in deploy-dev: the token is read at run time and never
+      # stored in GitHub. If Azure login or the vault is the thing that broke,
+      # this job cannot send and fails too. That is accepted; there is no
+      # fallback.
+      - name: Fetch Postmark token from Key Vault
+        env:
+          SECRETS_RG: ${{ vars.PROJECT_NAME }}-secrets-rg
+        run: |
+          KV_NAME=$(az keyvault list -g "$SECRETS_RG" --query "[0].name" -o tsv)
+          TOKEN=$(az keyvault secret show --vault-name "$KV_NAME" \
+            --name shared-postmark-api-token --query value -o tsv)
+          echo "::add-mask::$TOKEN"
+          echo "POSTMARK_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      # No continue-on-error, unlike the other mail steps: sending is all this
+      # job does, so a send that fails should show red.
+      #
+      # The image version is written out from run_number, not read from
+      # build-image's output, which is empty when build-image fails before its
+      # version step.
+      #
+      # The last line of the body covers one overlap. When deploy-dev fails
+      # after the VM has an address, its "Dev VM Ready" mail still goes out and
+      # still says the deploy succeeded, so this mail says which one to believe.
+      - name: Email Notification - Dev Build Failed
+        uses: dawidd6/action-send-mail@v18
+        with:
+          server_address: smtp.postmarkapp.com
+          server_port: 587
+          username: ${{ env.POSTMARK_TOKEN }}
+          password: ${{ env.POSTMARK_TOKEN }}
+          subject: "Dev Build FAILED - run ${{ github.run_number }}, attempt ${{ github.run_attempt }}"
+          to: ${{ vars.NOTIFY_EMAIL_TO }}
+          from: ${{ vars.NOTIFY_EMAIL_FROM }}
+          body: |
+            The dev build failed.
+
+            Build Image: ${{ needs.build-image.result }}
+            Prepare Database: ${{ needs.prepare-database.result }}
+            Sync Blob Storage: ${{ needs.sync-blob-storage.result }}
+            Deploy Dev: ${{ needs.deploy-dev.result }}
+
+            A skipped job did not run because a job before it failed.
+
+            Drupal Ref: ${{ github.event.client_payload.drupal_ref }}
+            Drupal SHA: ${{ github.event.client_payload.drupal_sha }}
+            Run Attempt: ${{ github.run_attempt }}
+
+            View this run attempt:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+
+            To retry, use "Re-run failed jobs", not "Re-run all jobs". The image
+            version is 0.0.${{ github.run_number }} on every attempt of this run, so
+            once Build Image has published it, running Build Image again stops at
+            "Check the gallery version is free" with "already exists".
+
+            ${{ needs.deploy-dev.result == 'failure' && 'Deploy Dev failed. If a "Dev VM Ready" mail for this run also arrived, the VM is up but the deploy did not pass its checks. Go by this mail.' || '' }}
