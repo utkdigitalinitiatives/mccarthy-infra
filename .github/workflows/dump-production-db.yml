@@ -11,9 +11,12 @@ name: Dump Production Database
 #      `no new privileges` flag, so every sudo returns "sudo: The 'no new
 #      privileges' flag is set, which prevents sudo from running as root."
 # A laptop cannot substitute either. Both PostgreSQL servers carry exactly one
-# firewall rule, AllowAzureServices (0.0.0.0-0.0.0.0), so no client IP is
-# permitted at all. Any dump must originate from inside Azure. That is tighter
-# than lib-main, deliberately, and worth keeping.
+# standing firewall rule, AllowAzureServices (0.0.0.0-0.0.0.0), so no client IP
+# is allowed in for longer than one job. A dump must originate from inside Azure
+# or from a workflow job: GitHub runs some hosted jobs outside Azure, so the job
+# adds a rule for its own runner's address and removes it when the dump is done
+# (.github/scripts/db-firewall.sh). That is tighter than lib-main, deliberately,
+# and worth keeping.
 #
 # WHY NOT AN ARTIFACT. The obvious shape -- dump, then actions/upload-artifact --
 # is disqualified because mccarthy-infra and mccarthy-index are both PUBLIC, so
@@ -63,8 +66,14 @@ jobs:
       DUMP_CONTAINER: db-dumps
       PG_MAJOR: ${{ vars.PG_MAJOR || '18' }}
       PGSSLMODE: require
+      # One rule per run attempt, so that no other job's rule is touched.
+      DB_FIREWALL_RULE: gh-runner-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
+      # Only for .github/scripts/db-firewall.sh.
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+
       - name: Azure Login
         uses: azure/login@v3.0.0
         with:
@@ -172,6 +181,28 @@ jobs:
           fi
           echo "Pinned $("$PGBIN/pg_dump" --version) at $PGBIN"
 
+      # The server allows only Azure addresses, and a runner does not always
+      # have one. See .github/scripts/db-firewall.sh. Last before the dump, so
+      # that the cheap checks above fail first and the rule lives no longer than
+      # the dump needs it.
+      - name: Allow this runner through the database firewall
+        id: db_firewall_open
+        run: |
+          .github/scripts/db-firewall.sh open "$DB_FIREWALL_RULE" "$PROD_RG/$PSQL_NAME"
+
+      # az holds the GitHub OIDC token from the last azure/login and must present it
+      # again to get a token for a new resource such as Key Vault. That OIDC token
+      # expires 5 minutes after login (AADSTS700024), so log in again right before
+      # the first Key Vault call that runs after a long step. The firewall step
+      # takes about a minute per server and has taken four (lib-main-infra,
+      # 2026-12-07).
+      - name: Azure CLI Login (refresh for Key Vault)
+        uses: azure/login@v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
       - name: Dump production
         id: dump
         run: |
@@ -212,6 +243,13 @@ jobs:
             | gzip -9 > "$DUMP_FILE"
 
           ls -lh "$DUMP_FILE"
+
+      # Runs even when the dump failed or the job was cancelled, but not when
+      # the job stopped before the rule was added.
+      - name: Remove this runner from the database firewall
+        if: always() && steps.db_firewall_open.outcome != 'skipped'
+        run: |
+          .github/scripts/db-firewall.sh close "$DB_FIREWALL_RULE" "$PROD_RG/$PSQL_NAME"
 
       - name: Verify the dump is complete
         env:

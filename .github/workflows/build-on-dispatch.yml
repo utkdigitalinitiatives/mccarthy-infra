@@ -270,8 +270,18 @@ jobs:
     concurrency:
       group: devtest-database
       cancel-in-progress: false
+    env:
+      # One rule per run attempt, so that no other job's rule is touched.
+      DB_FIREWALL_RULE: gh-runner-${{ github.run_id }}-${{ github.run_attempt }}
+      # Named once, so that the close step covers exactly what the open step did.
+      PROD_DB_SERVER: ${{ vars.PROJECT_NAME }}-production-rg/${{ vars.PROJECT_NAME }}-production-psql
+      DEVTEST_DB_SERVER: ${{ vars.PROJECT_NAME }}-devtest-rg/${{ vars.PROJECT_NAME }}-devtest-psql
 
     steps:
+      # Only for .github/scripts/db-firewall.sh.
+      - name: Checkout infrastructure code
+        uses: actions/checkout@v7.0.1
+
       - name: Azure Login
         uses: azure/login@v3.0.0
         with:
@@ -323,6 +333,27 @@ jobs:
               exit 1
             fi
           fi
+
+      # Both servers allow only Azure addresses, and a runner does not always
+      # have one. See .github/scripts/db-firewall.sh. After the start step,
+      # because a rule cannot be added to a stopped server.
+      - name: Allow this runner through the database firewalls
+        id: db_firewall_open
+        run: |
+          .github/scripts/db-firewall.sh open "$DB_FIREWALL_RULE" \
+            "$PROD_DB_SERVER" "$DEVTEST_DB_SERVER"
+
+      # az holds the GitHub OIDC token from the last azure/login and must present it
+      # again to get a token for a new resource such as Key Vault. That OIDC token
+      # expires 5 minutes after login (AADSTS700024), so log in again right before
+      # the first Key Vault call that runs after a long step. The firewall step
+      # takes about two minutes and has taken five (lib-main-infra, 2026-12-07).
+      - name: Azure CLI Login (refresh for Key Vault)
+        uses: azure/login@v3.0.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sync production database to devtest
         env:
@@ -391,6 +422,14 @@ jobs:
 
           echo "Database sync complete"
           rm -f /tmp/production.dump
+
+      # Runs even when the sync failed or the job was cancelled, but not when
+      # the job stopped before the rule was added.
+      - name: Remove this runner from the database firewalls
+        if: always() && steps.db_firewall_open.outcome != 'skipped'
+        run: |
+          .github/scripts/db-firewall.sh close "$DB_FIREWALL_RULE" \
+            "$PROD_DB_SERVER" "$DEVTEST_DB_SERVER"
 
   # ---------------------------------------------------------------------------
   # Sync production blob media into devtest
